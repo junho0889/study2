@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Redis 실시간 데모</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, "Segoe UI", "Malgun Gothic", sans-serif;
+      margin: 0; background: #0f172a; color: #e2e8f0;
+      display: flex; flex-direction: column; align-items: center; padding: 24px;
+    }
+    h1 { color: #f87171; margin-bottom: 4px; }
+    .sub { color: #94a3b8; margin-bottom: 20px; font-size: 14px; }
+    .card {
+      background: #1e293b; border-radius: 12px; padding: 20px;
+      width: 100%; max-width: 640px; margin-bottom: 16px;
+    }
+    .stats { display: flex; gap: 12px; }
+    .stat {
+      flex: 1; background: #334155; border-radius: 10px; padding: 16px; text-align: center;
+    }
+    .stat .num { font-size: 32px; font-weight: 700; color: #38bdf8; }
+    .stat .label { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+    .row { display: flex; gap: 8px; }
+    input {
+      padding: 12px; border-radius: 8px; border: 1px solid #475569;
+      background: #0f172a; color: #e2e8f0; font-size: 15px;
+    }
+    #user { width: 120px; }
+    #text { flex: 1; }
+    button {
+      padding: 12px 20px; border: none; border-radius: 8px;
+      background: #f87171; color: white; font-weight: 700; cursor: pointer; font-size: 15px;
+    }
+    button:hover { background: #ef4444; }
+    #feed { max-height: 360px; overflow-y: auto; }
+    .msg {
+      padding: 10px 12px; border-radius: 8px; background: #334155;
+      margin-bottom: 8px; animation: pop .3s ease;
+    }
+    .msg .who { color: #38bdf8; font-weight: 700; margin-right: 8px; }
+    @keyframes pop { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; } }
+    .flow { font-size: 13px; color: #94a3b8; line-height: 1.7; }
+    code { background: #0f172a; padding: 2px 6px; border-radius: 4px; color: #fbbf24; }
+  </style>
+</head>
+<body>
+  <h1>⚡ Redis 실시간 데모</h1>
+  <div class="sub">메시지를 보내면 → Redis를 거쳐 → 모든 화면에 실시간으로 나타납니다</div>
+
+  <div class="card stats">
+    <div class="stat">
+      <div class="num" id="count">0</div>
+      <div class="label">전체 메시지 (INCR 카운터)</div>
+    </div>
+    <div class="stat">
+      <div class="num" id="recentLen">0</div>
+      <div class="label">최근 목록 (List)</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input id="user" placeholder="이름" />
+      <input id="text" placeholder="메시지를 입력하고 Enter" />
+      <button onclick="send()">전송</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div id="feed"></div>
+  </div>
+
+  <div class="card flow">
+    <b>🔄 데이터 흐름</b><br />
+    1. 전송 → <code>POST /send</code><br />
+    2. 서버가 Redis에 <code>INCR</code> + <code>LPUSH</code> + <code>PUBLISH</code> 실행<br />
+    3. <code>PUBLISH</code> 한 메시지를 모든 브라우저가 <code>/stream</code>(SSE)으로 실시간 수신<br />
+    👉 다른 탭을 하나 더 열어두면 실시간 방송을 체감할 수 있어요.<br />
+    👉 <b>RedisInsight</b>(localhost:5540)에서 <code>demo:*</code> 키가 바뀌는 걸 직접 보세요.
+  </div>
+
+  <script>
+    const feed = document.getElementById("feed");
+    const countEl = document.getElementById("count");
+    const recentLenEl = document.getElementById("recentLen");
+
+    function addMsg(m, prepend = true) {
+      const div = document.createElement("div");
+      div.className = "msg";
+      div.innerHTML = `<span class="who">${escapeHtml(m.user)}</span>${escapeHtml(m.text)}`;
+      if (prepend) feed.prepend(div);
+      else feed.appendChild(div);
+    }
+    function escapeHtml(s) {
+      return (s || "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+    }
+
+    // 첫 로딩: 기존 통계 + 최근 메시지 불러오기
+    async function loadStats() {
+      const res = await fetch("/stats");
+      const data = await res.json();
+      countEl.textContent = data.count;
+      recentLenEl.textContent = data.recent.length;
+      feed.innerHTML = "";
+      data.recent.forEach(m => addMsg(m, false));
+    }
+
+    async function send() {
+      const user = document.getElementById("user").value;
+      const textInput = document.getElementById("text");
+      const text = textInput.value.trim();
+      if (!text) return;
+      await fetch("/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user, text }),
+      });
+      textInput.value = "";
+    }
+
+    document.getElementById("text").addEventListener("keydown", e => {
+      if (e.key === "Enter") send();
+    });
+
+    // 실시간 수신 (SSE): Redis Pub/Sub -> 서버 -> 브라우저
+    const evt = new EventSource("/stream");
+    evt.onmessage = e => {
+      const m = JSON.parse(e.data);
+      addMsg(m, true);
+      countEl.textContent = parseInt(countEl.textContent) + 1;
+      recentLenEl.textContent = Math.min(parseInt(recentLenEl.textContent) + 1, 50);
+    };
+
+    loadStats();
+  </script>
+</body>
+</html>
